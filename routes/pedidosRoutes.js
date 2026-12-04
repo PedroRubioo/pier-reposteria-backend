@@ -30,7 +30,7 @@ router.get('/mis-pedidos', verifyToken, async (req, res) => {
     if (vista !== undefined && vista !== 'en_curso') return res.status(400).json({ success: false, message: 'Vista no válida' });
     const result = await pool.query(`
       SELECT p.*,
-        (SELECT json_agg(json_build_object('nombre', pi.nombre_producto, 'cantidad', pi.cantidad, 'tamano', pi.tamano,
+        (SELECT json_agg(json_build_object('nombre', pi.nombre_producto, 'cantidad', pi.cantidad, 'tamano', pi.tamano, 'temperatura', pi.temperatura,
                 'precio_unitario', pi.precio_unitario, 'subtotal', pi.subtotal,
                 'producto_id', pi.producto_id, 'imagen_url', pr.imagen_url) ORDER BY pi.id)
            FROM core.tblpedido_items pi LEFT JOIN core.tblproductos pr ON pr.id = pi.producto_id
@@ -166,7 +166,7 @@ const VISTAS_PEDIDOS = {
 // completo=1: los renglones del pedido y su entrega más reciente (activa o no)
 const DETALLE_COMPLETO = `
       LEFT JOIN LATERAL (SELECT COALESCE(json_agg(json_build_object('producto_id', i.producto_id, 'nombre', i.nombre_producto,
-               'cantidad', i.cantidad, 'tamano', i.tamano, 'precio_unitario', i.precio_unitario, 'subtotal', i.subtotal)
+               'cantidad', i.cantidad, 'tamano', i.tamano, 'temperatura', i.temperatura, 'precio_unitario', i.precio_unitario, 'subtotal', i.subtotal)
                ORDER BY i.id), '[]'::json) AS items FROM core.tblpedido_items i WHERE i.pedido_id = p.id) it ON TRUE
       LEFT JOIN LATERAL (SELECT json_build_object('id', x.id, 'estado', x.estado,
                'repartidor_nombre', TRIM(rr.nombre || ' ' || rr.apellido), 'motivo_fallo', x.motivo_fallo,

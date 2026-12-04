@@ -6,6 +6,7 @@ const { pool } = require('../config/database');
 const { verifyToken } = require('../middleware/auth');
 const { textoLibre, enteroPositivo, coloniaNormalizadaSql } = require('../utils/validacionCliente');
 const { JOIN_PROMO_VIGENTE, precioConPromocion } = require('../utils/promociones');
+const { precioDeLista, temperaturaDelPedido } = require('../utils/temperaturaProducto');
 const { diaHuejutla } = require('../utils/fechasHuejutla');
 const { registrarAuditoria, recortar } = require('../utils/auditoria');
 const { crearNotificacion, notificarConEmail, notificarRoles } = require('../services/notificacionHelper');
@@ -46,6 +47,7 @@ function horarioValido(valor) {
 async function obtenerCarrito(db, userId, permitirFuturo = false) {
   const carrito = await db.query(
     `SELECT ci.*, p.nombre, p.precio_chico, p.precio_grande, p.stock_online, p.activo,
+            p.opcion_temperatura, p.precio_frio_chico, p.precio_frio_grande,
             c.activo AS categoria_activa, pr.descuento_porcentaje AS promo_descuento,
             SUM(ci.cantidad) OVER (PARTITION BY ci.producto_id)::int AS cantidad_producto
        FROM core.tblcarrito_items ci
@@ -74,15 +76,16 @@ async function obtenerCarrito(db, userId, permitirFuturo = false) {
       productosFaltantes.add(item.producto_id);
       faltantes.push(item.nombre);
     }
-    const precioBase = (item.tamano === 'grande' && item.precio_grande)
-      ? parseFloat(item.precio_grande)
-      : parseFloat(item.precio_chico);
+    // Tamaño y temperatura (una bebida fría puede costar distinto); sin
+    // elegir se cobra como caliente
+    const precioBase = precioDeLista(item, item.tamano, item.temperatura);
     const precio = precioConPromocion(precioBase, item.promo_descuento);
     const importe = precio * item.cantidad;
     subtotal += importe;
     items.push({
       producto_id: item.producto_id, nombre: item.nombre,
       cantidad: item.cantidad, tamano: item.tamano,
+      temperatura: temperaturaDelPedido(item, item.temperatura),
       precio_unitario: precio, subtotal: importe,
       sin_stock: sinStock,
     });
@@ -501,9 +504,9 @@ router.post('/confirmar', verifyToken, async (req, res) => {
         }
       }
       await client.query(
-        `INSERT INTO core.tblpedido_items (pedido_id, producto_id, nombre_producto, cantidad, tamano, precio_unitario, subtotal, stock_descontado)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [pedido.id, item.producto_id, item.nombre, item.cantidad, item.tamano, item.precio_unitario, item.subtotal, stockDescontado]
+        `INSERT INTO core.tblpedido_items (pedido_id, producto_id, nombre_producto, cantidad, tamano, temperatura, precio_unitario, subtotal, stock_descontado)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [pedido.id, item.producto_id, item.nombre, item.cantidad, item.tamano, item.temperatura, item.precio_unitario, item.subtotal, stockDescontado]
       );
     }
 

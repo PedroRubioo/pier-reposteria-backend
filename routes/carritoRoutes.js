@@ -5,6 +5,7 @@ const { pool } = require('../config/database');
 const { verifyToken } = require('../middleware/auth');
 const { enteroPositivo } = require('../utils/validacionCliente');
 const { JOIN_PROMO_VIGENTE, precioConPromocion } = require('../utils/promociones');
+const { TEMPERATURAS, precioDeLista } = require('../utils/temperaturaProducto');
 
 const TAMANOS = ['chico', 'grande'];
 // chk_carrito_items_cantidad: un renglón (producto y tamaño) admite de 1 a 100
@@ -32,11 +33,11 @@ router.get('/', verifyToken, async (req, res) => {
     const userId = req.user.userId;
     const result = await pool.query(`
       SELECT
-        ci.id AS carrito_item_id, ci.cantidad, ci.tamano, ci.created_at AS agregado_el,
+        ci.id AS carrito_item_id, ci.cantidad, ci.tamano, ci.temperatura, ci.created_at AS agregado_el,
         p.id AS producto_id, p.nombre, p.descripcion, p.precio_chico, p.precio_grande,
+        p.opcion_temperatura, p.precio_frio_chico, p.precio_frio_grande,
         p.imagen_url, p.stock_online, p.activo, c.activo AS categoria_activa,
         c.nombre AS categoria,
-        CASE WHEN ci.tamano = 'grande' AND p.precio_grande IS NOT NULL THEN p.precio_grande ELSE p.precio_chico END AS precio_unitario,
         pr.descuento_porcentaje AS promo_descuento, pr.precio_oferta AS promo_precio_oferta, pr.tipo AS promo_tipo, pr.nombre_temporada AS promo_nombre,
         SUM(ci.cantidad) OVER (PARTITION BY ci.producto_id)::int AS cantidad_producto
       FROM core.tblcarrito_items ci
@@ -48,7 +49,8 @@ router.get('/', verifyToken, async (req, res) => {
     `, [userId]);
 
     const items = result.rows.map(i => {
-      const precioBase = parseFloat(i.precio_unitario);
+      // Tamaño y temperatura: una bebida fría puede costar distinto
+      const precioBase = precioDeLista(i, i.tamano, i.temperatura);
       const precioFinal = precioConPromocion(precioBase, i.promo_descuento);
       return {
         ...i,
@@ -85,22 +87,31 @@ router.get('/count', verifyToken, async (req, res) => {
 });
 
 // Agregar al carrito. El producto se bloquea mientras se suma: dos clics
-// seguidos se forman y la existencia cuenta todos los tamaños del producto
+// seguidos se forman y la existencia cuenta todos los tamaños del producto.
+// temperatura ('caliente' | 'fria') solo vale en productos con la opción.
+// exigir_temperatura: la web la pide siempre; si falta en una bebida que la
+// tiene, responde 400 ELIGE_TEMPERATURA con los precios para que el cliente
+// elija. La app y Alexa todavía no la mandan: su renglón queda sin elegir
 router.post('/', verifyToken, async (req, res) => {
   const userId = req.user.userId;
   const productoId = enteroPositivo(req.body.producto_id);
   const cantidad = enteroPositivo(req.body.cantidad);
   const tamano = req.body.tamano === undefined || req.body.tamano === null || req.body.tamano === '' ? 'chico' : req.body.tamano;
+  const temperaturaPedida = req.body.temperatura === undefined || req.body.temperatura === null || req.body.temperatura === '' ? null : req.body.temperatura;
   if (!productoId) return res.status(400).json({ success: false, message: 'Producto y cantidad son requeridos' });
   if (!cantidad) return res.status(400).json({ success: false, message: 'La cantidad debe ser un número entero mayor que 0' });
   if (!TAMANOS.includes(tamano)) return res.status(400).json({ success: false, message: 'Tamaño no válido' });
+  if (temperaturaPedida !== null && !TEMPERATURAS.includes(temperaturaPedida)) {
+    return res.status(400).json({ success: false, message: 'Temperatura no válida: caliente o fria' });
+  }
 
   let client;
   try {
     client = await pool.connect();
     await client.query('BEGIN');
     const producto = await client.query(
-      `SELECT p.id, p.nombre, p.stock_online, p.activo, p.precio_grande, c.activo AS categoria_activa
+      `SELECT p.id, p.nombre, p.stock_online, p.activo, p.precio_chico, p.precio_grande,
+              p.opcion_temperatura, p.precio_frio_chico, p.precio_frio_grande, c.activo AS categoria_activa
          FROM core.tblproductos p JOIN core.tblcategorias c ON c.id = p.categoria_id
         WHERE p.id = $1 FOR UPDATE OF p`,
       [productoId]
@@ -128,18 +139,39 @@ router.post('/', verifyToken, async (req, res) => {
       return res.status(400).json({ success: false, message: `Solo quedan ${p.stock_online} unidades` });
     }
 
-    const renglon = await client.query(
-      `INSERT INTO core.tblcarrito_items (usuario_id, producto_id, cantidad, tamano, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, NOW(), NOW())
-       ON CONFLICT (usuario_id, producto_id, tamano)
-       DO UPDATE SET cantidad = core.tblcarrito_items.cantidad + EXCLUDED.cantidad, updated_at = NOW()
-       RETURNING cantidad, (xmax = 0) AS nuevo`,
-      [userId, productoId, cantidad, tamano]
+    const temperatura = p.opcion_temperatura ? temperaturaPedida : null;
+    if (p.opcion_temperatura && temperatura === null && req.body.exigir_temperatura === true) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({
+        success: false,
+        codigo: 'ELIGE_TEMPERATURA',
+        message: `¿Caliente o fría? Elige cómo quieres "${p.nombre}"`,
+        temperaturas: TEMPERATURAS.map((t) => ({ temperatura: t, precio: precioDeLista(p, tamano, t) })),
+      });
+    }
+
+    // Mismo producto, tamaño y temperatura: se suma al renglón. Sin ON
+    // CONFLICT: el producto ya está bloqueado, así que dos clics se forman
+    const previo = await client.query(
+      `SELECT id FROM core.tblcarrito_items
+        WHERE usuario_id = $1 AND producto_id = $2 AND tamano = $3 AND temperatura IS NOT DISTINCT FROM $4`,
+      [userId, productoId, tamano, temperatura]
     );
+    const nuevo = previo.rows.length === 0;
+    const renglon = nuevo
+      ? await client.query(
+        `INSERT INTO core.tblcarrito_items (usuario_id, producto_id, cantidad, tamano, temperatura, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) RETURNING cantidad`,
+        [userId, productoId, cantidad, tamano, temperatura]
+      )
+      : await client.query(
+        'UPDATE core.tblcarrito_items SET cantidad = cantidad + $1, updated_at = NOW() WHERE id = $2 RETURNING cantidad',
+        [cantidad, previo.rows[0].id]
+      );
     const count = await contarCarrito(client, userId);
     await client.query('COMMIT');
 
-    const { cantidad: nueva, nuevo } = renglon.rows[0];
+    const { cantidad: nueva } = renglon.rows[0];
     if (nuevo) return res.status(201).json({ success: true, message: `"${p.nombre}" agregado al carrito`, count });
     res.json({ success: true, message: `Cantidad actualizada a ${nueva}`, count });
   } catch (error) {

@@ -5,6 +5,7 @@ const { pool } = require('../config/database');
 const { verifyToken, verifyRole } = require('../middleware/auth');
 const { accesoVigente } = require('../middleware/usuarioVigente');
 const { registrarAuditoria } = require('../utils/auditoria');
+const { leerOpcionTemperatura } = require('../utils/temperaturaProducto');
 
 // ══════════════════════════════════════
 // PÚBLICOS (sin auth)
@@ -66,6 +67,7 @@ router.get('/productos', async (req, res) => {
         p.imagen_url, p.imagen_public_id, p.imagenes, p.ingredientes,
         p.sabor, p.tamano, p.tipo, p.popular, p.es_nuevo,
         p.stock_online, p.activo, p.created_at,
+        p.opcion_temperatura, p.precio_frio_chico, p.precio_frio_grande,
         c.id AS categoria_id, c.nombre AS categoria,
         COALESCE(AVG(r.rating), 0)::NUMERIC(2,1) AS rating,
         COUNT(DISTINCT r.id)::INTEGER AS reviews
@@ -304,10 +306,15 @@ router.post('/productos', verifyToken, verifyRole('empleado', 'gerencia', 'direc
     if (!nombre || !categoria_id || !precio_chico) {
       return res.status(400).json({ success: false, message: 'Nombre, categoría y precio son requeridos' });
     }
+    // Bebida fría o caliente (opcional): con su precio frío si es distinto
+    const temperatura = leerOpcionTemperatura(req.body, precio_grande || null);
+    if (temperatura.error) return res.status(400).json({ success: false, message: temperatura.error });
     const result = await pool.query(`
-      INSERT INTO core.tblproductos (nombre, descripcion, categoria_id, precio_chico, precio_grande, imagen_url, imagen_public_id, imagenes, ingredientes, sabor, tamano, tipo, popular, es_nuevo, stock_online, activo, created_at, updated_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,true,NOW(),NOW()) RETURNING *
-    `, [nombre, descripcion, categoria_id, precio_chico, precio_grande || null, imagen_url || null, imagen_public_id || null, imagenes ? JSON.stringify(imagenes) : null, ingredientes || null, sabor || null, tamano || null, tipo || null, popular || false, es_nuevo || false, stock_online || 0]);
+      INSERT INTO core.tblproductos (nombre, descripcion, categoria_id, precio_chico, precio_grande, imagen_url, imagen_public_id, imagenes, ingredientes, sabor, tamano, tipo, popular, es_nuevo, stock_online,
+                                     opcion_temperatura, precio_frio_chico, precio_frio_grande, activo, created_at, updated_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,true,NOW(),NOW()) RETURNING *
+    `, [nombre, descripcion, categoria_id, precio_chico, precio_grande || null, imagen_url || null, imagen_public_id || null, imagenes ? JSON.stringify(imagenes) : null, ingredientes || null, sabor || null, tamano || null, tipo || null, popular || false, es_nuevo || false, stock_online || 0,
+      temperatura.cambia ? temperatura.opcion : false, temperatura.cambia ? temperatura.frioChico : null, temperatura.cambia ? temperatura.frioGrande : null]);
 
     // Notificación masiva: nuevo producto
     const { crearNotificacionMasiva } = require('../services/notificacionHelper');
@@ -375,7 +382,13 @@ router.put('/productos/:id', verifyToken, verifyRole('empleado', 'gerencia', 'di
     const borrarPrecioGrande = Object.prototype.hasOwnProperty.call(req.body, 'precio_grande') && req.body.precio_grande === null;
     // Stock previo: la bitácora solo lo menciona si cambió
     // (el formulario de edición manda el stock aunque no se toque)
-    const previa = await pool.query('SELECT stock_online FROM core.tblproductos WHERE id = $1', [id]);
+    const previa = await pool.query('SELECT stock_online, precio_grande FROM core.tblproductos WHERE id = $1', [id]);
+    if (previa.rows.length === 0) return res.status(404).json({ success: false, message: 'Producto no encontrado' });
+    // Bebida fría o caliente: se valida contra el precio grande con el que queda.
+    // Si el cuerpo no trae la opción, se conserva (sin tamaño grande, sin precio frío grande)
+    const precioGrandeFinal = borrarPrecioGrande ? null : (precio_grande ?? previa.rows[0].precio_grande);
+    const temperatura = leerOpcionTemperatura(req.body, precioGrandeFinal);
+    if (temperatura.error) return res.status(400).json({ success: false, message: temperatura.error });
     const result = await pool.query(`
       UPDATE core.tblproductos SET
         nombre = COALESCE($1, nombre), descripcion = COALESCE($2, descripcion), categoria_id = COALESCE($3, categoria_id),
@@ -383,9 +396,13 @@ router.put('/productos/:id', verifyToken, verifyRole('empleado', 'gerencia', 'di
         imagen_url = COALESCE($6, imagen_url), imagen_public_id = COALESCE($7, imagen_public_id), imagenes = COALESCE($8, imagenes),
         ingredientes = COALESCE($9, ingredientes), sabor = COALESCE($10, sabor), tamano = COALESCE($11, tamano), tipo = COALESCE($12, tipo),
         popular = COALESCE($13, popular), es_nuevo = COALESCE($14, es_nuevo), stock_online = COALESCE($15, stock_online), activo = COALESCE($16, activo),
+        opcion_temperatura = CASE WHEN $19::boolean THEN $20::boolean ELSE opcion_temperatura END,
+        precio_frio_chico = CASE WHEN $19::boolean THEN $21::numeric ELSE precio_frio_chico END,
+        precio_frio_grande = CASE WHEN $19::boolean THEN $22::numeric WHEN $18::boolean THEN NULL ELSE precio_frio_grande END,
         updated_at = NOW()
       WHERE id = $17 RETURNING *
-    `, [nombre, descripcion, categoria_id, precio_chico, precio_grande, imagen_url, imagen_public_id, imagenes ? JSON.stringify(imagenes) : null, ingredientes, sabor, tamano, tipo, popular, es_nuevo, stock_online, activo, id, borrarPrecioGrande]);
+    `, [nombre, descripcion, categoria_id, precio_chico, precio_grande, imagen_url, imagen_public_id, imagenes ? JSON.stringify(imagenes) : null, ingredientes, sabor, tamano, tipo, popular, es_nuevo, stock_online, activo, id, borrarPrecioGrande,
+      temperatura.cambia, temperatura.cambia ? temperatura.opcion : null, temperatura.cambia ? temperatura.frioChico : null, temperatura.cambia ? temperatura.frioGrande : null]);
     if (result.rows.length === 0) return res.status(404).json({ success: false, message: 'Producto no encontrado' });
     const producto = result.rows[0];
     let detalles = `"${producto.nombre}"`;

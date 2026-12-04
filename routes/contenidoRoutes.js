@@ -1,7 +1,7 @@
 // routes/contenidoRoutes.js — Editor del sitio (/api/contenido)
 //
-// Contenido del sitio público que Dirección general cambia viendo la página
-// real: lectura pública de todo lo publicado, publicación de varios bloques
+// Contenido del sitio público que Dirección general y el empleado cambian
+// viendo la página real: lectura pública de todo lo publicado, publicación de varios bloques
 // en una sola transacción y subida de fotos a Cloudinary. El contrato
 // completo está en Diseno_Editor_Sitio.md (§2); el catálogo de bloques y las
 // reglas puras, en utils/contenidoSitio.js. Está exento del sanitizador
@@ -25,14 +25,16 @@ const {
 // PERMISOS
 // ══════════════════════════════════════
 
-// Publicar y subir fotos: solo Dirección general, con el rol leído de la
-// base en cada petición (no el que quedó dentro del JWT)
-const SOLO_DIRECCION = [
+// Publicar y subir fotos: Dirección general y, desde dic-2026 (lo pidió la
+// clienta), también el empleado. El rol se lee de la base en cada petición
+// (no el que quedó dentro del JWT)
+const EDITORES = ['direccion_general', 'empleado'];
+const PUEDE_EDITAR = [
   verifyToken,
   cargarUsuarioVigente,
-  (req, res, next) => (req.usuario.rol === 'direccion_general'
+  (req, res, next) => (EDITORES.includes(req.usuario.rol)
     ? next()
-    : res.status(403).json({ success: false, message: 'Solo Dirección general puede editar el sitio' })),
+    : res.status(403).json({ success: false, message: 'Solo Dirección general y el personal de mostrador pueden editar el sitio' })),
 ];
 
 // ══════════════════════════════════════
@@ -144,7 +146,7 @@ router.get('/', async (req, res) => {
 });
 
 // ── Publicar cambios: { bloques: { [bloque]: valor } } (1–30) ──
-router.put('/', SOLO_DIRECCION, async (req, res) => {
+router.put('/', PUEDE_EDITAR, async (req, res) => {
   const bloques = esObjeto(req.body) ? req.body.bloques : undefined;
   const cantidad = esObjeto(bloques) ? Object.keys(bloques).length : 0;
   if (cantidad < 1 || cantidad > MAX_BLOQUES) {
@@ -219,7 +221,7 @@ router.put('/', SOLO_DIRECCION, async (req, res) => {
 });
 
 // ── Subir una foto (2000 px en webp, carpeta del sitio) ──
-router.post('/imagen', SOLO_DIRECCION, exigirCloudinary, recibirImagen, async (req, res) => {
+router.post('/imagen', PUEDE_EDITAR, exigirCloudinary, recibirImagen, async (req, res) => {
   if (!req.file) return res.status(400).json({ success: false, message: 'No se envió ninguna imagen' });
   try {
     const resultado = await subirACloudinary(req.file.buffer);

@@ -231,7 +231,7 @@ function renglonRespuesta(f) {
   }
   return {
     ...comunes,
-    producto_id: f.producto_id, categoria: f.categoria, imagen_url: f.imagen_url,
+    producto_id: f.producto_id, categoria: f.categoria, tipo_producto: f.tipo_producto, imagen_url: f.imagen_url,
     tamano_catalogo: f.tamano_catalogo, indicaciones: f.indicaciones,
     precio_unitario: f.precio_unitario, subtotal: f.subtotal,
   };
@@ -313,7 +313,8 @@ router.get('/catalogo', PUEDE_VER, async (req, res) => {
       leerContexto(pool),
       conProductos
         ? pool.query(
-          `SELECT p.id, p.nombre, c.nombre AS categoria, p.precio_chico, p.precio_grande, p.imagen_url
+          // tipo_producto: el tipo «Mesa de postres» hace aparecer la sección de colores
+          `SELECT p.id, p.nombre, c.nombre AS categoria, p.tipo AS tipo_producto, p.precio_chico, p.precio_grande, p.imagen_url
            FROM core.tblproductos p JOIN core.tblcategorias c ON c.id = p.categoria_id
            WHERE p.activo AND c.activo
            ORDER BY c.orden, c.nombre, p.nombre`
@@ -630,7 +631,8 @@ router.get('/:id', PUEDE_VER, async (req, res) => {
         [id, hoy]
       ),
       pool.query(
-        `SELECT i.id, i.tipo, i.orden, i.nombre, i.cantidad, i.producto_id, ca.nombre AS categoria, p.imagen_url,
+        `SELECT i.id, i.tipo, i.orden, i.nombre, i.cantidad, i.producto_id, ca.nombre AS categoria,
+                p.tipo AS tipo_producto, p.imagen_url,
                 i.tamano_catalogo, i.indicaciones, i.sabor, i.tamano, i.forma, i.num_pisos, i.decoracion,
                 i.color_fondo, i.leyenda, i.descripcion, i.insumos, i.precio_unitario, i.subtotal
          FROM core.tblcomanda_items i

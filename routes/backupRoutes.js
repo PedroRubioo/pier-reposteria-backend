@@ -5,9 +5,21 @@ const { accesoVigente } = require('../middleware/usuarioVigente');
 const { pool } = require('../config/database');
 const { registrarAuditoria, recortar } = require('../utils/auditoria');
 const { revisarRestauracion } = require('../utils/restauracionSQL');
+const { fraseRespaldos, descifrarRespaldo } = require('../utils/cifradoRespaldo');
+const { entradasZip, extraerEntrada } = require('../utils/zipSimple');
+const zlib = require('zlib');
 
 const GITHUB_REPO = 'PedroRubioo/pier-reposteria';
 const WORKFLOW_FILE = 'backup-neon.yml';
+const API_REPO = `https://api.github.com/repos/${GITHUB_REPO}`;
+
+// Desde el 5-dic-2026 el workflow cifra cada respaldo (el repositorio es
+// público) y lo sube como neon-backup-cifrado-<run>; los anteriores
+// (neon-backup-<run>) vienen en claro y se entregan tal cual.
+const PREFIJO_RESPALDO = 'neon-backup';
+const PREFIJO_CIFRADO = 'neon-backup-cifrado-';
+const PAGINAS_ARTEFACTOS = 10;
+const LIMITE_DESCARGA = 200 * 1024 * 1024;
 
 // Solo Dirección General, con el rol leído de la base (no el del JWT)
 const SOLO_DIRECCION = accesoVigente(['direccion_general']);
@@ -19,14 +31,52 @@ function getGitHubHeaders() {
   };
 }
 
+// GitHub devuelve 100 artefactos por página y los del pipeline de seguridad
+// también cuentan: se recorren varias páginas para no esconder respaldos.
+async function artefactosDeRespaldo() {
+  const lista = [];
+  for (let pagina = 1; pagina <= PAGINAS_ARTEFACTOS; pagina++) {
+    const { data } = await axios.get(`${API_REPO}/actions/artifacts?per_page=100&page=${pagina}`, {
+      headers: getGitHubHeaders(),
+      timeout: 20000,
+    });
+    lista.push(...data.artifacts.filter(a => a.name.startsWith(PREFIJO_RESPALDO) && !a.expired));
+    if (data.artifacts.length < 100) break;
+  }
+  return lista;
+}
+
+// Cómo van los respaldos automáticos: si la programación sigue activa (GitHub
+// la apaga tras 60 días sin actividad en un repositorio público), la última
+// ejecución y el último respaldo bueno. Si GitHub no contesta: null.
+async function estadoAutomatico() {
+  try {
+    const [flujo, ejecuciones] = await Promise.all([
+      axios.get(`${API_REPO}/actions/workflows/${WORKFLOW_FILE}`, { headers: getGitHubHeaders(), timeout: 20000 }),
+      axios.get(`${API_REPO}/actions/workflows/${WORKFLOW_FILE}/runs?per_page=30&exclude_pull_requests=true`, {
+        headers: getGitHubHeaders(),
+        timeout: 20000,
+      }),
+    ]);
+    const corridas = ejecuciones.data.workflow_runs || [];
+    const ultima = corridas.find(r => r.status === 'completed') || null;
+    const ultimoExito = corridas.find(r => r.conclusion === 'success') || null;
+    return {
+      programacion_activa: flujo.data.state === 'active',
+      en_curso: corridas.some(r => r.status !== 'completed'),
+      ultima: ultima ? { resultado: ultima.conclusion, fecha: ultima.updated_at, url: ultima.html_url } : null,
+      ultimo_exito: ultimoExito ? ultimoExito.updated_at : null,
+    };
+  } catch (error) {
+    console.error('Error al consultar el estado de los respaldos:', error.message);
+    return null;
+  }
+}
+
 router.get('/list', SOLO_DIRECCION, async (req, res) => {
   try {
-    const response = await axios.get(
-      `https://api.github.com/repos/${GITHUB_REPO}/actions/artifacts?per_page=100`,
-      { headers: getGitHubHeaders() }
-    );
-    const backups = response.data.artifacts
-      .filter(a => a.name.startsWith('neon-backup') && !a.expired)
+    const [artefactos, automatico] = await Promise.all([artefactosDeRespaldo(), estadoAutomatico()]);
+    const backups = artefactos
       .map(a => ({
         id: a.id,
         nombre: a.name,
@@ -36,20 +86,60 @@ router.get('/list', SOLO_DIRECCION, async (req, res) => {
           hour: '2-digit', minute: '2-digit'
         }),
         tamaño: (a.size_in_bytes / 1024).toFixed(2) + ' KB',
-        url: a.archive_download_url
+        url: a.archive_download_url,
+        cifrado: a.name.startsWith(PREFIJO_CIFRADO)
       }));
-    res.json({ success: true, backups });
+    res.json({ success: true, backups, automatico });
   } catch (error) {
     console.error('Error en /list:', error.message);
     res.status(500).json({ success: false, message: 'Error al obtener backups' });
   }
 });
 
+// Respaldo cifrado + llave configurada en el servidor: se baja el ZIP, se
+// descifra la copia SQL y se entrega como .sql. Sin llave, o si el respaldo es
+// de antes del cifrado, se entrega el ZIP tal como lo guarda GitHub.
 router.get('/download/:id', SOLO_DIRECCION, async (req, res) => {
+  if (!/^\d{1,20}$/.test(req.params.id)) {
+    return res.status(400).json({ success: false, message: 'Respaldo no válido' });
+  }
   try {
+    const { data: artefacto } = await axios.get(`${API_REPO}/actions/artifacts/${req.params.id}`, {
+      headers: getGitHubHeaders(),
+      timeout: 20000,
+    });
+    if (!artefacto.name.startsWith(PREFIJO_RESPALDO) || artefacto.expired) {
+      return res.status(404).json({ success: false, message: 'Respaldo no encontrado' });
+    }
+    const frase = fraseRespaldos();
+    if (artefacto.name.startsWith(PREFIJO_CIFRADO) && frase) {
+      const { data } = await axios.get(`${API_REPO}/actions/artifacts/${req.params.id}/zip`, {
+        headers: getGitHubHeaders(),
+        responseType: 'arraybuffer',
+        maxContentLength: LIMITE_DESCARGA,
+        timeout: 120000,
+      });
+      const zip = Buffer.from(data);
+      const entrada = entradasZip(zip).find(e => /^respaldo-\d{8}-\d{6}\.sql\.gz\.enc$/.test(e.nombre));
+      if (!entrada) throw new Error('El respaldo no trae la copia SQL');
+      let sql;
+      try {
+        sql = zlib.gunzipSync(descifrarRespaldo(extraerEntrada(zip, entrada), frase));
+      } catch (error) {
+        console.error('Error al descifrar el respaldo:', error.message);
+        return res.status(500).json({
+          success: false,
+          message: 'No se pudo descifrar el respaldo: la llave del servidor no corresponde con la de GitHub o el archivo está dañado.',
+        });
+      }
+      registrarAuditoria({ usuario_id: req.user.userId, accion: 'Descargó respaldo', entidad: 'backup', entidad_id: null, detalles: `artefacto ${req.params.id} (descifrado)`, ip: req.ip });
+      res.setHeader('Content-Type', 'application/sql; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename=${entrada.nombre.replace(/\.gz\.enc$/, '')}`);
+      return res.send(sql);
+    }
     const response = await axios({
       method: 'get',
-      url: `https://api.github.com/repos/${GITHUB_REPO}/actions/artifacts/${req.params.id}/zip`,
+      url: `${API_REPO}/actions/artifacts/${req.params.id}/zip`,
       headers: getGitHubHeaders(),
       responseType: 'stream'
     });
@@ -60,7 +150,11 @@ router.get('/download/:id', SOLO_DIRECCION, async (req, res) => {
     response.data.pipe(res);
   } catch (error) {
     console.error('Error en /download:', error.message);
-    res.status(500).json({ success: false, message: 'Error al descargar' });
+    if (res.headersSent) return res.end();
+    res.status(error.response?.status === 404 ? 404 : 500).json({
+      success: false,
+      message: error.response?.status === 404 ? 'Respaldo no encontrado' : 'Error al descargar'
+    });
   }
 });
 
@@ -83,13 +177,16 @@ router.delete('/delete/:id', SOLO_DIRECCION, async (req, res) => {
 
 router.post('/generar', SOLO_DIRECCION, async (req, res) => {
   try {
+    // Si GitHub apagó la programación por inactividad, esto la vuelve a encender
+    await axios.put(`${API_REPO}/actions/workflows/${WORKFLOW_FILE}/enable`, null, { headers: getGitHubHeaders(), timeout: 20000 })
+      .catch(error => console.error('No se pudo reactivar la programación de respaldos:', error.message));
     await axios.post(
       `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/${WORKFLOW_FILE}/dispatches`,
       { ref: 'main' },
       { headers: getGitHubHeaders() }
     );
     registrarAuditoria({ usuario_id: req.user.userId, accion: 'Generó respaldo', entidad: 'backup', entidad_id: null, detalles: 'manual', ip: req.ip });
-    res.json({ success: true, message: 'Respaldo iniciado. Aparecerá en la lista en ~30 segundos.' });
+    res.json({ success: true, message: 'Respaldo iniciado. Se revisa y se prueba antes de guardarse: aparecerá en la lista en unos 3 minutos.' });
   } catch (error) {
     console.error('Error en /generar:', error.message);
     res.status(500).json({ success: false, message: 'Error al generar respaldo' });

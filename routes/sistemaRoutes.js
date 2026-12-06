@@ -9,6 +9,8 @@ const axios = require('axios');
 const { pool } = require('../config/database');
 const { accesoVigente } = require('../middleware/usuarioVigente');
 const { diaHuejutla, horaHuejutla, sumarDias } = require('../utils/fechasHuejutla');
+const { modoLlaveStripe } = require('../utils/modoStripe');
+const { fraseRespaldos } = require('../utils/cifradoRespaldo');
 
 // El mismo repositorio de respaldos que routes/backupRoutes.js
 const GITHUB_REPO = 'PedroRubioo/pier-reposteria';
@@ -48,6 +50,11 @@ async function revisarBase() {
 
 function revisarCobros() {
   const llave = process.env.STRIPE_SECRET_KEY || '';
+  const secreta = modoLlaveStripe(llave);
+  const publica = modoLlaveStripe(process.env.STRIPE_PUBLISHABLE_KEY);
+  if (secreta && publica !== secreta) {
+    return { estado: 'error', detalle: 'La llave pública no es del mismo modo que la secreta (real o de prueba): ningún pago pasa' };
+  }
   if (/^(sk|rk)_live_/.test(llave)) return { estado: 'ok', detalle: 'Modo real: los pagos con tarjeta cobran dinero de verdad' };
   if (/^(sk|rk)_test_/.test(llave)) return { estado: 'atencion', detalle: 'Modo de prueba: los pagos no cobran dinero real' };
   if (configurada(llave)) return { estado: 'atencion', detalle: 'La llave de cobros no tiene un formato reconocido' };
@@ -86,13 +93,19 @@ async function revisarRespaldos() {
       headers: { Authorization: `token ${process.env.GITHUB_TOKEN}`, Accept: 'application/vnd.github.v3+json' },
       timeout: 8000,
     });
-    const fechas = data.artifacts
+    const respaldos = data.artifacts
       .filter(a => a.name.startsWith('neon-backup') && !a.expired)
-      .map(a => new Date(a.created_at).getTime());
-    if (fechas.length === 0) return { estado: 'atencion', detalle: 'No hay respaldos guardados' };
-    const ultimo = Math.max(...fechas);
-    const vigente = Date.now() - ultimo <= HORAS_RESPALDO_VIGENTE * 3600000;
-    return { estado: vigente ? 'ok' : 'atencion', detalle: `Último respaldo: ${cuando(new Date(ultimo))}` };
+      .map(a => ({ fecha: new Date(a.created_at).getTime(), cifrado: a.name.startsWith('neon-backup-cifrado-') }))
+      .sort((a, b) => b.fecha - a.fecha);
+    if (respaldos.length === 0) return { estado: 'atencion', detalle: 'No hay respaldos guardados' };
+    const ultimo = respaldos[0];
+    const detalle = `Último respaldo: ${cuando(new Date(ultimo.fecha))}`;
+    // Cifrados en GitHub: sin la llave aquí se descargan sin poder abrirse
+    if (ultimo.cifrado && !fraseRespaldos()) {
+      return { estado: 'atencion', detalle: `${detalle}. Falta BACKUP_ENCRYPTION_KEY en el servidor: se descargan cifrados` };
+    }
+    const vigente = Date.now() - ultimo.fecha <= HORAS_RESPALDO_VIGENTE * 3600000;
+    return { estado: vigente ? 'ok' : 'atencion', detalle };
   } catch (error) {
     console.error('Estado del sistema, respaldos:', error.message);
     return { estado: 'error', detalle: 'No se pudo consultar los respaldos' };

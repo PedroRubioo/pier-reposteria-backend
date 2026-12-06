@@ -12,6 +12,18 @@ const { registrarAuditoria, recortar } = require('../utils/auditoria');
 const { crearNotificacion, notificarConEmail, notificarRoles } = require('../services/notificacionHelper');
 
 const stripe = require('stripe')(process.env.STRIPE_SECRET_KEY);
+const { modoLlaveStripe } = require('../utils/modoStripe');
+
+// La llave secreta (Render) y la pública (la que reciben la web y la app)
+// deben ser del mismo modo: con una real y otra de prueba, Stripe no
+// encuentra el intent en el navegador y ningún pago pasa. Se revisa en cada
+// cobro para que un cambio de llaves a medias se note de inmediato.
+function cobrosMalConfigurados() {
+  const secreta = modoLlaveStripe(process.env.STRIPE_SECRET_KEY);
+  const publica = modoLlaveStripe(process.env.STRIPE_PUBLISHABLE_KEY);
+  if (secreta && publica && secreta === publica) return null;
+  return `llave secreta: ${secreta || 'sin configurar'}, llave pública: ${publica || 'sin configurar'}`;
+}
 
 // ¿La recogida es para OTRO día? (fecha en huso de Huejutla, UTC-6).
 // Un pedido para fecha futura puede aceptar productos sin stock HOY:
@@ -133,6 +145,14 @@ async function resolverEnvio(db, userId, tipoEntrega, direccionId) {
 
 // ── Crear Payment Intent (desde el carrito, SIN crear pedido) ──
 router.post('/crear-intent', verifyToken, async (req, res) => {
+  const configuracion = cobrosMalConfigurados();
+  if (configuracion) {
+    console.error(`Cobros mal configurados (${configuracion})`);
+    return res.status(503).json({
+      success: false,
+      message: 'Por ahora no podemos recibir pagos con tarjeta. Ya avisamos a la tienda; inténtalo más tarde.',
+    });
+  }
   try {
     const userId = req.user.userId;
     const tipoEntrega = req.body.tipo_entrega === 'domicilio' ? 'domicilio' : 'pickup';
@@ -332,8 +352,22 @@ router.post('/confirmar', verifyToken, async (req, res) => {
   let enTransaccion = false;
   let cobroConfirmado = false;
   try {
-    // Verificar el Payment Intent con Stripe
-    const paymentIntent = await stripe.paymentIntents.retrieve(payment_intent_id);
+    // Verificar el Payment Intent con Stripe. Si no existe en la cuenta (por
+    // ejemplo, un pago de PRUEBA guardado en el navegador antes de pasar a
+    // llaves reales), nunca hubo cobro: se responde como no completado para
+    // que la web y la app suelten ese pago pendiente y dejen volver a pagar.
+    let paymentIntent;
+    try {
+      paymentIntent = await stripe.paymentIntents.retrieve(payment_intent_id);
+    } catch (stripeError) {
+      if (stripeError.code !== 'resource_missing') throw stripeError;
+      console.error(`Confirmar: el intent ${payment_intent_id} no existe en esta cuenta de Stripe`);
+      return res.status(400).json({
+        success: false,
+        message: 'Este pago no existe en la cuenta de cobros de la tienda: no se te cargó nada.',
+        status: 'not_found'
+      });
+    }
 
     if (paymentIntent.status !== 'succeeded') {
       return res.status(400).json({
